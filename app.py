@@ -13,6 +13,8 @@ from authlib.integrations.flask_client import OAuth
 from flask_mail import Mail, Message
 from sendgrid import SendGridAPIClient
 from sendgrid.helpers.mail import Mail as SendGridMail
+import sib_api_v3_sdk
+from sib_api_v3_sdk.rest import ApiException
 import qrcode
 import io
 import base64
@@ -70,6 +72,75 @@ RAZORPAY_KEY_SECRET = os.getenv('RAZORPAY_KEY_SECRET', 'secret_placeholder')
 rzp_client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
 
 chatbot = MuseumChatbot()
+
+def send_otp(email, name, otp):
+    """
+    Unified function to send OTP via multiple services:
+    1. Brevo (Primary)
+    2. SendGrid (Secondary)
+    3. SMTP (Fallback)
+    4. Mock Console (Fail-safe)
+    """
+    print(f"DEBUG: Attempting to send OTP to {email}...")
+    
+    # 1. Try Brevo API (Primary)
+    brevo_key = os.getenv('BREVO_API_KEY', '').strip()
+    if brevo_key and "your" not in brevo_key.lower():
+        print("DEBUG: Using Brevo API for delivery...")
+        try:
+            configuration = sib_api_v3_sdk.Configuration()
+            configuration.api_key['api-key'] = brevo_key
+            api_instance = sib_api_v3_sdk.TransactionalEmailsApi(sib_api_v3_sdk.ApiClient(configuration))
+            
+            sender_email = os.getenv('BREVO_SENDER_EMAIL', os.getenv('MAIL_USERNAME')).strip()
+            sender_name = os.getenv('BREVO_SENDER_NAME', 'MuseumBot AI').strip()
+            
+            send_smtp_email = sib_api_v3_sdk.SendSmtpEmail(
+                to=[{"email": email, "name": name}],
+                sender={"email": sender_email, "name": sender_name},
+                subject="Your MuseumBot Verification Code",
+                html_content=f"<h3>Hello {name},</h3><p>Your One-Time Password (OTP) for MuseumBot is: <b>{otp}</b></p><p>Please enter this code to complete your login.</p>"
+            )
+            api_instance.send_transac_email(send_smtp_email)
+            print("DEBUG: Email sent via Brevo successfully!")
+            return True
+        except ApiException as e:
+            print(f"DEBUG: Brevo API failed: {str(e)}")
+
+    # 2. Try SendGrid API (Secondary)
+    sendgrid_key = os.getenv('SENDGRID_API_KEY', '').strip()
+    if sendgrid_key and "your" not in sendgrid_key.lower():
+        print("DEBUG: Using SendGrid API for delivery...")
+        try:
+            sg_client = SendGridAPIClient(sendgrid_key)
+            sender = os.getenv('SENDER_EMAIL', app.config['MAIL_USERNAME']).strip()
+            message = SendGridMail(
+                from_email=sender,
+                to_emails=email,
+                subject="Your MuseumBot Verification Code",
+                plain_text_content=f"Hello {name},\n\nYour One-Time Password (OTP) is: {otp}"
+            )
+            sg_client.send(message)
+            print("DEBUG: Email sent via SendGrid successfully!")
+            return True
+        except Exception as e:
+            print(f"DEBUG: SendGrid API failed: {str(e)}")
+
+    # 3. Fallback to Standard SMTP
+    if app.config['MAIL_PASSWORD'] and "your" not in app.config['MAIL_PASSWORD'].lower():
+        print("DEBUG: Using SMTP for delivery...")
+        try:
+            msg = Message("Your MuseumBot Verification Code", recipients=[email])
+            msg.body = f"Hello {name},\n\nYour OTP is: {otp}"
+            mail.send(msg)
+            print("DEBUG: Email sent via SMTP successfully!")
+            return True
+        except Exception as e:
+            print(f"CRITICAL SMTP ERROR: {str(e)}")
+
+    # 4. Mock Console Output (Fail-safe)
+    print(f"!!! [FAIL-SAFE] OTP for {email} ({name}) is: {otp} !!!")
+    return False
 
 @app.route('/debug-url')
 def debug_url():
@@ -178,19 +249,11 @@ def google_mock_callback(user_info):
     conn.commit()
     conn.close()
     
-    # Send OTP (Mock)
-    if not os.getenv('MAIL_PASSWORD') or "your" in os.getenv('MAIL_PASSWORD').lower():
-        print(f"MOCK EMAIL: To {email}, OTP is {otp}")
+    # Send OTP
+    success = send_otp(email, name, otp)
+    if not success:
         session['mock_otp'] = otp # For easy testing
-        flash(f"Check server console for OTP (Mock Mode).")
-    else:
-        try:
-            msg = Message("Your MuseumBot Verification Code", recipients=[email])
-            msg.body = f"Hello {name},\n\nYour OTP is: {otp}"
-            mail.send(msg)
-        except:
-            flash("Email config failed. Check console for OTP.")
-            session['mock_otp'] = otp
+        flash(f"Check server console for OTP (Fail-safe Mode).")
             
     session['temp_email'] = email
     return redirect(url_for('verify_otp'))
@@ -229,48 +292,14 @@ def google_callback():
         conn.commit()
         conn.close()
         
-        # 3. Send OTP Email with Timeout protection
-        # We print the code to the log BEFORE sending, just in case the network hangs
-        print(f"DEBUG: Attempting to send OTP email to {email}...")
-        print(f"[FAIL-SAFE] OTP for {email} is: {otp}")
+        # 3. Send OTP Email
+        success = send_otp(email, name, otp)
         
-        # 3a. Try SendGrid API (Recommended for Render)
-        sendgrid_key = os.getenv('SENDGRID_API_KEY', '').strip()
-        if sendgrid_key:
-            print("DEBUG: Using SendGrid API for delivery...")
-            try:
-                sg_client = SendGridAPIClient(sendgrid_key)
-                sender = os.getenv('SENDER_EMAIL', app.config['MAIL_USERNAME']).strip()
-                message = SendGridMail(
-                    from_email=sender,
-                    to_emails=email,
-                    subject="Your MuseumBot Verification Code",
-                    plain_text_content=f"Hello {name},\n\nYour One-Time Password (OTP) for MuseumBot is: {otp}\n\nPlease enter this on the verification page to complete your login."
-                )
-                sg_client.send(message)
-                print("DEBUG: Email sent via SendGrid successfully!")
-                session['temp_email'] = email
-                session['temp_name'] = name
-                return redirect(url_for('verify_otp'))
-            except Exception as sg_err:
-                print(f"DEBUG: SendGrid API failed: {str(sg_err)}")
-        
-        # 3b. Fallback to Standard SMTP (if SendGrid not configured)
-        try:
-            # Set a local timeout for this send attempt (5 seconds)
-            import socket
-            socket.setdefaulttimeout(5)
-            
-            msg = Message("Your MuseumBot Verification Code", recipients=[email])
-            msg.body = f"Hello {name},\n\nYour One-Time Password (OTP) for MuseumBot is: {otp}\n\nPlease enter this on the verification page to complete your login."
-            mail.send(msg)
-            print("DEBUG: Email sent successfully!")
+        if success:
             session['temp_email'] = email
             session['temp_name'] = name
             return redirect(url_for('verify_otp'))
-        except Exception as e:
-            print(f"CRITICAL SMTP ERROR: {str(e)}")
-            print(f"[FAIL-SAFE] OTP for {email} is: {otp}")
+        else:
             flash(f"Email service temporarily unreachable. Code has been logged to the server console for developers.", "warning")
             session['temp_email'] = email
             session['temp_name'] = name
@@ -613,4 +642,4 @@ def check_payment_status():
         return jsonify({'success': False, 'message': str(e)}), 500
 
 if __name__ == '__main__':
-    app.run(debug=True, port=5000)
+    app.run(debug=True, port=5001)
